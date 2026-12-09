@@ -1,102 +1,208 @@
-#include <Wire.h>
-#include "Adafruit_TCS34725.h"
 #include <Servo.h>
 
-// Servos and Sensor
-Servo servo1, servo2, servo3;
-Adafruit_TCS34725 tcs = Adafruit_TCS34725(TCS34725_INTEGRATIONTIME_600MS, TCS34725_GAIN_1X);
+// Conveyor Control Pin
+const int RELAY_PIN = 5;
 
-// RGB LED Pins
-#define RED_LED_PIN 11
-#define GREEN_LED_PIN 9
-#define BLUE_LED_PIN 10
+// Sorting Servo Pins
+const int RED_SERVO_PIN   = 10;
+const int GREEN_SERVO_PIN = 11;
+const int WHITE_SERVO_PIN = 9;
 
-// Color thresholds (keep your values)
-#define RED_THRESHOLD   12500
-#define GREEN_THRESHOLD 11500
-#define WHITE_THRESHOLD 37000
+// Timing Configuration
+#define DEFECT_DELAY   22000  // 5 seconds conveyor run for defects
+#define RED_DELAY      4500  // 5 seconds for red items
+#define GREEN_DELAY    11000  // 5 seconds for green items
+#define WHITE_DELAY    17000  // 5 seconds for white items
+#define PUSH_HOLD      2000  // 2 seconds to hold sorting position
+#define RETURN_HOLD    1000  // 1 second to return to home position
+#define STARTUP_HOLD   2000  // 2 seconds startup hold at 180 before detach
 
-// Relay Pin
-#define RELAY_PIN 7
+// Servo Objects
+Servo redServo, greenServo, whiteServo;
 
-// Timing
-#define CHECK_INTERVAL 2000  // 2 seconds between readings
+// State Machine
+enum State { IDLE, CONVEYOR_RUNNING, SERVO_ACTIVE, DEFECT_PROCESSING };
+State currentState = IDLE;
 
-unsigned long lastCheck = 0;
+// Timing and Control
+unsigned long actionStartTime;
+uint8_t activeColor = 0;  // 0=none, 1=red, 2=green, 3=white
 
 void setup() {
-  pinMode(RED_LED_PIN, OUTPUT);
-  pinMode(GREEN_LED_PIN, OUTPUT);
-  pinMode(BLUE_LED_PIN, OUTPUT);
+  // Initialize conveyor relay control
   pinMode(RELAY_PIN, OUTPUT);
-  setLED(0, 0, 0);
+  digitalWrite(RELAY_PIN, LOW);
 
-  servo1.attach(3);
-  servo2.attach(5);
-  servo3.attach(6);
-  resetServos();
+  // ---- STARTUP: all servos go to 180, hold 2s, then detach ----
+  redServo.attach(RED_SERVO_PIN);
+  greenServo.attach(GREEN_SERVO_PIN);
+  whiteServo.attach(WHITE_SERVO_PIN);
 
+  redServo.write(180);
+  greenServo.write(180);
+  whiteServo.write(180);
+
+  delay(STARTUP_HOLD);       // hold 2 seconds
+
+  redServo.detach();
+  greenServo.detach();
+  whiteServo.detach();
+  // ------------------------------------------------------------
+
+  // Start serial communication at 9600 baud
   Serial.begin(9600);
-  if (!tcs.begin()) {
-    Serial.println("Sensor error!");
-    while(1);
-  }
 }
 
 void loop() {
-  if (millis() - lastCheck >= CHECK_INTERVAL) {
-    checkColor();
-    lastCheck = millis();
+  // Check for incoming serial commands
+  if (Serial.available() > 0) {
+    char command = Serial.read();
+    processCommand(command);
+  }
+
+  // Execute state machine
+  switch(currentState) {
+    case IDLE:
+      // Nothing to do, waiting for command
+      break;
+
+    case CONVEYOR_RUNNING:
+      handleConveyor();
+      break;
+
+    case SERVO_ACTIVE:
+      handleServoMovement();
+      break;
+
+    case DEFECT_PROCESSING:
+      handleDefective();
+      break;
   }
 }
 
-void checkColor() {
-  uint16_t r, g, b, c;
-  tcs.getRawData(&r, &g, &b, &c);
-  
-  if (r > RED_THRESHOLD && r > g && r > b) {
-    processColor(1, 255, 0, 0);  // Red
-  } 
-  else if (g > GREEN_THRESHOLD && g > r && g > b) {
-    processColor(2, 0, 255, 0);  // Green
-  } 
-  else if (r > WHITE_THRESHOLD && g > WHITE_THRESHOLD && b > WHITE_THRESHOLD) {
-    processColor(3, 255, 255, 255);  // White
-  }
-  else {
-    Serial.println("Unknown color");
-    resetServos();
+// Process incoming serial commands
+void processCommand(char cmd) {
+  // Only process commands when in IDLE state
+  if (currentState != IDLE) return;
+
+  switch(cmd) {
+    case 'D':  // Defective item
+      startDefectiveProcessing();
+      break;
+    case 'R':  // Red item
+      startColorProcessing(1);
+      break;
+    case 'G':  // Green item
+      startColorProcessing(2);
+      break;
+    case 'W':  // White item
+      startColorProcessing(3);
+      break;
+    // Ignore unknown commands
   }
 }
 
-void processColor(uint8_t color, int ledR, int ledG, int ledB) {
-  setLED(ledR, ledG, ledB);
-  digitalWrite(RELAY_PIN, HIGH);
-  delay(1000);  // Relay ON time
+// Start defective item processing
+void startDefectiveProcessing() {
+  currentState = DEFECT_PROCESSING;
+  actionStartTime = millis();
+  digitalWrite(RELAY_PIN, HIGH);  // Start conveyor
+}
 
-  // Move servo
-  switch(color) {
-    case 1: servo1.write(90); break;
-    case 2: servo2.write(90); break;
-    case 3: servo3.write(90); break;
+// Start color-specific item processing
+void startColorProcessing(uint8_t color) {
+  activeColor = color;
+  currentState = CONVEYOR_RUNNING;
+  actionStartTime = millis();
+  digitalWrite(RELAY_PIN, HIGH);  // Start conveyor
+}
+
+// Handle conveyor running state
+void handleConveyor() {
+  unsigned long colorDelay = getColorDelay();
+
+  // Check if conveyor has run long enough
+  if (millis() - actionStartTime >= colorDelay) {
+    currentState = SERVO_ACTIVE;
+    actionStartTime = millis();
+    digitalWrite(RELAY_PIN, LOW);  // Stop conveyor
+    activateSortingServo();        // Attach + move only the correct servo
   }
-  
-  delay(2000);  // Hold servo position
-  
-  // Reset
-  resetServos();
-  digitalWrite(RELAY_PIN, LOW);
-  setLED(0, 0, 0);
 }
 
-void resetServos() {
-  servo1.write(180);
-  servo2.write(180);
-  servo3.write(180);
+// Attach + activate ONLY the correct sorting servo
+void activateSortingServo() {
+  switch(activeColor) {
+    case 1:  // Red
+      redServo.attach(RED_SERVO_PIN);
+      redServo.write(90);
+      break;
+    case 2:  // Green
+      greenServo.attach(GREEN_SERVO_PIN);
+      greenServo.write(90);
+      break;
+    case 3:  // White
+      whiteServo.attach(WHITE_SERVO_PIN);
+      whiteServo.write(90);
+      break;
+  }
 }
 
-void setLED(int r, int g, int b) {
-  analogWrite(RED_LED_PIN, r);
-  analogWrite(GREEN_LED_PIN, g);
-  analogWrite(BLUE_LED_PIN, b);
+// Return ONLY the active servo to home position
+void returnActiveServoToStart() {
+  switch(activeColor) {
+    case 1:  redServo.write(180);   break;
+    case 2:  greenServo.write(180); break;
+    case 3:  whiteServo.write(180); break;
+  }
+}
+
+// Detach ONLY the active servo (releases holding torque / current)
+void detachActiveServo() {
+  switch(activeColor) {
+    case 1:  redServo.detach();   break;
+    case 2:  greenServo.detach(); break;
+    case 3:  whiteServo.detach(); break;
+  }
+}
+
+// Handle servo movement state
+void handleServoMovement() {
+  unsigned long elapsed = millis() - actionStartTime;
+
+  // After holding push position, return the active servo to start
+  if (elapsed >= PUSH_HOLD && elapsed < (PUSH_HOLD + RETURN_HOLD)) {
+    returnActiveServoToStart();
+  }
+
+  // After full sequence, return to idle
+  if (elapsed >= (PUSH_HOLD + RETURN_HOLD)) {
+    finishProcessing();
+  }
+}
+
+// Handle defective item processing
+void handleDefective() {
+  if (millis() - actionStartTime >= DEFECT_DELAY) {
+    digitalWrite(RELAY_PIN, LOW);  // Stop conveyor
+    currentState = IDLE;           // Return to idle
+  }
+}
+
+// Clean up after successful processing
+void finishProcessing() {
+  returnActiveServoToStart();  // Ensure active servo is back at 180
+  detachActiveServo();         // Release its holding current
+  activeColor = 0;             // Reset active color
+  currentState = IDLE;         // Return to idle state
+}
+
+// Get conveyor run time based on color
+unsigned long getColorDelay() {
+  switch(activeColor) {
+    case 1: return RED_DELAY;
+    case 2: return GREEN_DELAY;
+    case 3: return WHITE_DELAY;
+    default: return 0;  // Should never happen
+  }
 }
